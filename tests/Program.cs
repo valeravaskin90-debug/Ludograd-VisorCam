@@ -5,18 +5,18 @@ using VisorCam;
 class Test {
  static int passed;
  static void Check(bool ok,string name){if(!ok) throw new Exception("FAIL "+name); passed++; Console.WriteLine("PASS "+name);}
- static byte[] Frame(byte h, byte w) => new byte[] {255,216,255,192,0,17,8,0,h,0,w,3,1,17,0,2,17,0,3,17,0,255,218,0,2,255,217};
+ static byte[] Frame(int h, int w) => new byte[] {255,216,255,192,0,17,8,(byte)(h>>8),(byte)h,(byte)(w>>8),(byte)w,3,1,17,0,2,17,0,3,17,0,255,218,0,2,255,217};
  static void Main(string[] args){
   // --- existing wire tests (unchanged) ---
   if(args.Length>0) Check(Wire.JpegOk(File.ReadAllBytes(args[0])),"real encoded JPEG fixture");
-  Check(Wire.JpegOk(Frame(96,96)),"bounded square JPEG header");
-  Check(!Wire.JpegOk(Frame(97,96)),"reject unexpected JPEG dimensions");
+  Check(Wire.JpegOk(Frame(256,256)),"bounded square JPEG header");
+  Check(!Wire.JpegOk(Frame(257,256)),"reject unexpected JPEG dimensions");
   Check(!Wire.JpegOk(new byte[]{255,216,255,192,255,255,255,217}),"reject truncated JPEG segment");
-  Check(!Wire.JpegOk(new byte[8193]),"reject oversize payload");
+  Check(!Wire.JpegOk(new byte[Wire.Max+1]),"reject oversize payload");
   Check(!Wire.JpegOk(new byte[]{255,216,255,217}),"reject missing frame header");
   var gate = new RateGate();
-  Check(gate.Allow(7,0) && !gate.Allow(7,0.10f) && gate.Allow(8,0.10f) && gate.Allow(7,0.25f),"per-sender rate limit");
-  gate.Remove(7); Check(gate.Allow(7,0.26f),"clear state on disconnect");
+  Check(gate.Allow(7,0,500) && gate.Allow(7,0,500) && gate.Allow(7,0,500) && gate.Allow(7,0,500) && !gate.Allow(7,0,500) && gate.Allow(8,0,500),"per-sender rate limit");
+  gate.Remove(7); Check(gate.Allow(7,0.26f,500),"clear state on disconnect");
 
   // --- F9 solo preview state tests ---
   var p=new PreviewLogic();
@@ -113,6 +113,42 @@ class Test {
   }
   Check(worst<.00002,$"same image scale at front projection on both axes including both wings (max {worst:F5})");
 
+  Check(Wire.PayloadBytes(9,8)==1,"one-byte control message after Netcode's eight-byte named header");
+  Check(Wire.PayloadBytes(Wire.Max+9+8,8)==Wire.Max+9,"maximum host frame does not count Netcode header");
+  Check(Wire.PayloadBytes(8,8)==0,"missing payload rejected by receive guard");
+  Check(Wire.PayloadBytes(8,9)==0 && Wire.PayloadBytes(8,-1)==0,"invalid reader cursor rejected");
+  Check(src.Contains("int payloadBytes=Wire.PayloadBytes(r.Length,r.Position)") &&
+        src.Contains("kind==Hello && payloadBytes==1") && src.Contains("kind==Ready && payloadBytes==1"),
+        "both hello/ready handshake checks use remaining payload, not reader length");
+
+  var sendClock=new FrameCadence();
+  sendClock.Start(0);
+  Check(!sendClock.Take(0) && !sendClock.Expired(7.99f),"startup waits for a new frame without sending blank video");
+  Check(sendClock.Expired(8.01f),"missing camera at startup expires");
+  sendClock.Start(0);
+  sendClock.Observe(.07f,true);
+  Check(sendClock.Take(.125f) && !sendClock.Take(.251f),"fresh frame between ticks is sent once");
+  sendClock.Observe(.26f,true);sendClock.Observe(.27f,false);
+  Check(sendClock.Take(.27f),"freshness survives a Unity update with no new camera frame");
+  Check(!sendClock.Expired(3.2f) && sendClock.Expired(3.3f),"timeout follows real frames, not send ticks");
+  Check(src.IndexOf("sendClock.Observe(now,webcamLive)",StringComparison.Ordinal) < src.IndexOf("sendClock.Take(now)",StringComparison.Ordinal) &&
+        src.Contains("sendClock.Observe(now,webcamLive)"),"lobby samples the camera before send throttling");
+
+  var pace=new FrameCadence();pace.Start(0);int sends=0;
+  for(int tick=0;tick<600;tick++){float now=tick/60f;pace.Observe(now,tick%2==0);if(pace.Take(now))sends++;}
+  Check(sends>=299 && sends<=300,"30 FPS source at 60 game FPS stays near 30 FPS");
+  var loaded=new RateGate();int small=0,large=0;
+  for(int frame=0;frame<300;frame++){
+   float now=frame/30f;
+   if(loaded.Allow(9,now,6300))small++;
+   if(loaded.Allow(10,now,Wire.Max))large++;
+  }
+  Check(small>=299 && large>0 && large<196,"network preserves 30 small frames per second, throttling oversized streams");
+  Check(Regex.Matches(src,@"new WebCamTexture\(chosen,640,480,FrameCadence\.Fps\)").Count==2,"both lobby and solo webcam request 30 FPS");
+
+  Check(!Wire.JpegOk(Frame(96,96)),"new channel refuses obsolete 96px payloads");
+  Check(src.Contains("Ludograd.VisorCam/2") && src.Contains("PreviewSide=480") && src.Contains("Face.Create(geometry,PreviewSide)"),"versioned high-resolution wire channel and separate 480px solo texture");
+  Check(src.Contains("Color32.Lerp") && src.Contains("outSide"),"camera resamples from the source instead of stretching a low-resolution preview");
   Console.WriteLine($"ALL {passed} PASSED");
  }
  static string FindPlugin(){

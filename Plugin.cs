@@ -13,7 +13,7 @@ using UnityEngine.Rendering.HighDefinition;
 using UnityEngine.SceneManagement;
 
 namespace VisorCam {
-[BepInPlugin("ludograd.visorcam.lab","LUDOGRAD VisorCam","0.3.3")]
+[BepInPlugin("ludograd.visorcam.lab","LUDOGRAD VisorCam","0.3.7")]
 public sealed class Plugin : BaseUnityPlugin {
  static ManualLogSource SLog;
  static ConfigEntry<string> SDevice;
@@ -38,7 +38,7 @@ public sealed class Plugin : BaseUnityPlugin {
      Hooked=true;
      SceneManager.sceneLoaded+=OnSceneLoaded;
    }
-   Logger.LogInfo("VisorCam 0.3.3 loaded; webcam remains off. Full-visor mesh + borderless F9 + background run active.");
+   Logger.LogInfo("VisorCam 0.3.7 loaded; webcam remains off. Full-visor mesh + borderless F9 + background run active.");
    if(SceneManager.GetActiveScene().isLoaded)EnsureRunner(SceneManager.GetActiveScene().name);
  }
  static void OnSceneLoaded(Scene scene,LoadSceneMode mode)=>EnsureRunner(scene.name);
@@ -54,9 +54,9 @@ public sealed class Plugin : BaseUnityPlugin {
 }
 
 internal sealed class Runner : MonoBehaviour {
- const string Channel="Ludograd.VisorCam/1";
+ const string Channel="Ludograd.VisorCam/2";
  const byte Hello=1, Ready=2, Frame=3, Stop=4;
- const float Interval=.25f, Expire=1.5f;
+ const float Expire=3f;
  // Visor center in spine.004 space (used for aiming preview camera directly at the visor opening)
  static readonly Vector3 VisorCenterOffset=new Vector3(-0.0015f,0.2430f,0.1970f);
  readonly HashSet<ulong> peers=new HashSet<ulong>();
@@ -66,7 +66,10 @@ internal sealed class Runner : MonoBehaviour {
  readonly Color32[] crop=new Color32[Wire.Side*Wire.Side];
  ManualLogSource Logger;
  NetworkManager net; bool ready, synthetic, heartbeatLogged;
- float next, until, cameraDeadline, helloAt;
+ readonly FrameCadence sendClock=new FrameCadence();
+ FrameBudget outgoing=new FrameBudget();
+ int jpegQuality=76;
+ float next, until, helloAt;
  string status;
  WebCamTexture camera; Texture2D encoded; Color32[] pixels;
  ConfigEntry<string> device;
@@ -76,7 +79,8 @@ internal sealed class Runner : MonoBehaviour {
  GUIStyle hudShadowStyle, hudMainStyle;
  // PREVIEW-BEGIN fields (strictly local: never touches net, peers, Send or Relay)
  readonly PreviewLogic preview=new PreviewLogic();
- readonly Color32[] previewCrop=new Color32[Wire.Side*Wire.Side];
+ const int PreviewSide=480;
+  readonly Color32[] previewCrop=new Color32[PreviewSide*PreviewSide];
  Face previewFace; Camera previewCam; RenderTexture previewTarget;
  GameObject previewBody; SkinnedMeshRenderer previewBodySmr;
  WebCamTexture previewWebcam; Color32[] previewPixels;
@@ -108,34 +112,49 @@ internal sealed class Runner : MonoBehaviour {
    UpdatePreview(kb);
    float now=Time.unscaledTime;
    if(net!=null && !net.IsServer && !ready && now>=helloAt){helloAt=now+2;Send(NetworkManager.ServerClientId,Hello,0,null);}
-   if(Active && (!CanSend || Local==null || Local.isPlayerDead))StopLocal(true);
-   if(Active && now>=next){
-    next=now+Interval;
-    try{
-     if(synthetic)PatternInto(now,crop);
-     else if(camera.width<32 || camera.height<32){
-      if(now>cameraDeadline){StopLocal(true);Note("Camera unavailable or in use");}
-      return;
-     } else if(!camera.didUpdateThisFrame){if(now>cameraDeadline){StopLocal(true);Note("No recent camera image");}return;}
-     else {cameraDeadline=now+3;CaptureFrom(camera,ref pixels,crop);}
-     if(encoded==null) encoded=new Texture2D(Wire.Side,Wire.Side,TextureFormat.RGB24,false);
-     encoded.SetPixels32(crop);encoded.Apply(false);
-     var jpeg=encoded.EncodeToJPG(50);
-     if(!Wire.JpegOk(jpeg))return;
-     if(net.IsServer)Relay(net.LocalClientId,Frame,jpeg);
-     else Send(NetworkManager.ServerClientId,Frame,0,jpeg);
-    }catch(Exception e){Logger?.LogWarning("Camera stopped: "+e.GetType().Name);StopLocal(true);}
-   }
+  if(Active && (!CanSend || Local==null || Local.isPlayerDead)){
+    StopLocal(true,"session ended, player unavailable or no modded peer");
+  }
+  if(Active){
+   try{
+    if(synthetic){
+     if(now<next)return;
+     next=now+FrameCadence.SendInterval;
+     PatternInto(now,crop);
+    }else{
+     // didUpdateThisFrame is only true for the current Unity update, not the next send slot.
+     bool webcamReady=camera.width>=32 && camera.height>=32;
+     bool webcamLive=webcamReady && camera.didUpdateThisFrame;
+     sendClock.Observe(now,webcamLive);
+     if(sendClock.Expired(now)){
+      string reason=webcamReady?"no fresh webcam frames for 3 seconds":"webcam did not start in 8 seconds";
+      StopLocal(true,reason);Note(reason);return;
+     }
+     if(!sendClock.Take(now))return;
+     CaptureFrom(camera,ref pixels,crop);
+    }
+    if(encoded==null) encoded=new Texture2D(Wire.Side,Wire.Side,TextureFormat.RGB24,false);
+    encoded.SetPixels32(crop);encoded.Apply(false);
+    var jpeg=encoded.EncodeToJPG(jpegQuality);
+    if(jpeg!=null && jpeg.Length>FrameBudget.TargetJpegBytes)jpegQuality=Math.Max(48,jpegQuality-5);
+    else if(jpeg!=null && jpeg.Length<FrameBudget.TargetJpegBytes*.72f)jpegQuality=Math.Min(82,jpegQuality+1);
+    if(jpeg!=null && jpeg.Length>Wire.Max)jpeg=encoded.EncodeToJPG(42);
+    if(!Wire.JpegOk(jpeg) || !outgoing.Allow(now,jpeg.Length+32))return;
+    if(net.IsServer)Relay(net.LocalClientId,Frame,jpeg);
+    else Send(NetworkManager.ServerClientId,Frame,0,jpeg);
+   }catch(Exception e){Logger?.LogWarning("Camera stopped: "+e.GetType().Name);StopLocal(true,"frame processing failed");}
+  }
  }
+
  bool CanSend=>net!=null && (net.IsServer?peers.Count>0:ready);
- void StartPattern(){if(!CanSend || Local==null || Local.isPlayerDead){Note("Join a private lobby with a modded friend");return;}synthetic=true;next=0;Note("TEST pattern ON (no camera)");}
+ void StartPattern(){if(!CanSend || Local==null || Local.isPlayerDead){Note("Join a private lobby with a modded friend");Logger?.LogInfo($"VisorCam network: test not started (role={(net==null?"none":net.IsServer?"host":"client")}, peers={peers.Count}, ready={ready}, player={Local!=null}).");return;}synthetic=true;outgoing=new FrameBudget();jpegQuality=76;next=0;Note("TEST pattern ON (no camera)");Logger?.LogInfo("VisorCam network: sending test pattern, webcam off.");}
  void StartCamera(){
    if(!CanSend || Local==null || Local.isPlayerDead){Note("Join a private lobby with a modded friend");return;}
    try{
     if(!PickDevice(out var chosen,out var why)){Note(why);return;}
     Application.runInBackground=true;
-    camera=new WebCamTexture(chosen,256,192,15);
-    camera.Play();cameraDeadline=Time.unscaledTime+8;next=0;Note("Camera ON: visible to modded lobby");
+    camera=new WebCamTexture(chosen,640,480,FrameCadence.Fps);
+    camera.Play();sendClock.Start(Time.unscaledTime);outgoing=new FrameBudget();jpegQuality=76;next=0;Logger?.LogInfo("VisorCam network: webcam explicitly enabled.");Note("Camera ON: visible to modded lobby");
    }catch(Exception e){Logger?.LogWarning("Camera could not start: "+e.GetType().Name);StopLocal(false);Note("Could not start camera");}
  }
  bool PickDevice(out string chosen,out string why){
@@ -149,7 +168,7 @@ internal sealed class Runner : MonoBehaviour {
    }
    return true;
  }
- void CaptureFrom(WebCamTexture cam,ref Color32[] buf,Color32[] dst){
+ void CaptureFrom(WebCamTexture cam,ref Color32[] buf,Color32[] dst,int outSide=Wire.Side){
    int sw=cam.width,sh=cam.height;
    if(sw>4096 || sh>4096 || ((long)sw*sh)>9000000)throw new InvalidOperationException();
    if(buf==null || buf.Length!=sw*sh)buf=new Color32[sw*sh];
@@ -158,28 +177,36 @@ internal sealed class Runner : MonoBehaviour {
    float zf=Mathf.Clamp(cropZoom!=null?cropZoom.Value:1.25f,1f,2.5f);
    int side=Math.Max(16,(int)(Math.Min(sw,sh)/zf));
    int angle=((cam.videoRotationAngle%360)+360)%360;
-   for(int v=0;v<Wire.Side;v++)for(int u=0;u<Wire.Side;u++){
-    int a=mirror.Value?Wire.Side-1-u:u,b=v;
-    if(angle==90){int o=a;a=Wire.Side-1-b;b=o;}
-    else if(angle==180){a=Wire.Side-1-a;b=Wire.Side-1-b;}
-    else if(angle==270){int o=a;a=b;b=Wire.Side-1-o;}
-    int sx=(sw-side)/2+(a*side)/Wire.Side,sy=(sh-side)/2+(b*side)/Wire.Side;
-    if(flip)sy=sh-1-sy;
-    dst[v*Wire.Side+u]=buf[sy*sw+sx];
+   int xOrigin=(sw-side)/2,yOrigin=(sh-side)/2;
+   bool mirrored=mirror.Value;
+   float step=(float)side/outSide;
+   for(int v=0;v<outSide;v++)for(int u=0;u<outSide;u++){
+    int a=mirrored?outSide-1-u:u,b=v;
+    if(angle==90){int o=a;a=outSide-1-b;b=o;}
+    else if(angle==180){a=outSide-1-a;b=outSide-1-b;}
+    else if(angle==270){int o=a;a=b;b=outSide-1-o;}
+    float x=Mathf.Clamp((a+.5f)*step-.5f,0f,side-1f)+xOrigin;
+    float y=Mathf.Clamp((b+.5f)*step-.5f,0f,side-1f)+yOrigin;
+    if(flip)y=sh-1-y;
+    int x0=(int)x,y0=(int)y,x1=Math.Min(x0+1,sw-1),y1=Math.Min(y0+1,sh-1);
+    var top=Color32.Lerp(buf[y0*sw+x0],buf[y0*sw+x1],x-x0);
+    var bottom=Color32.Lerp(buf[y1*sw+x0],buf[y1*sw+x1],x-x0);
+    dst[v*outSide+u]=Color32.Lerp(top,bottom,y-y0);
    }
  }
- static void PatternInto(float now,Color32[] dst){
+ static void PatternInto(float now,Color32[] dst,int edge=Wire.Side){
   int phase=(int)(now*12);
-  for(int v=0;v<Wire.Side;v++)for(int u=0;u<Wire.Side;u++){
-   bool eye=v>=56&&v<=65&&((u>=26&&u<=36)||(u>=59&&u<=69));
-   bool mouth=v>=30&&v<=36&&u>=30&&u<=66;
-   dst[v*Wire.Side+u]=eye||mouth?new Color32(9,24,30,255):new Color32(45,(byte)(120+(u+phase)%100),180,255);
+  for(int v=0;v<edge;v++)for(int u=0;u<edge;u++){
+   int x=u*96/edge,y=v*96/edge;
+   bool eye=y>=56&&y<=65&&((x>=26&&x<=36)||(x>=59&&x<=69));
+   bool mouth=y>=30&&y<=36&&x>=30&&x<=66;
+   dst[v*edge+u]=eye||mouth?new Color32(9,24,30,255):new Color32(45,(byte)(120+(x+phase)%100),180,255);
   }
  }
  // PREVIEW-BEGIN logic (strictly local: no Send, no Relay, no encoding, no disk writes)
  static void PreviewPatternInto(float now,Color32[] dst){
-  PatternInto(now,dst);
-  const int S=Wire.Side;
+  PatternInto(now,dst,PreviewSide);
+  const int S=PreviewSide;
   for(int v=0;v<S;v++)for(int u=0;u<S;u++){
    if((u==S/2||v==S/2)&&((u+v)&2)==0)dst[v*S+u]=new Color32(255,255,255,180);
   }
@@ -229,10 +256,10 @@ internal sealed class Runner : MonoBehaviour {
      if(previewWebcam.width<32 || previewWebcam.height<32){if(now>previewDeadline)StopPreviewWebcam("Камера недоступна или занята другим приложением");return;}
      if(!previewWebcam.didUpdateThisFrame){if(now>previewDeadline)StopPreviewWebcam("Нет свежих кадров с камеры");return;}
      previewDeadline=now+5;
-     CaptureFrom(previewWebcam,ref previewPixels,previewCrop);
+     CaptureFrom(previewWebcam,ref previewPixels,previewCrop,PreviewSide);
     } else {
      if(now<previewNext)return;
-     previewNext=now+1f/15f;
+     previewNext=now+FrameCadence.SendInterval;
      PreviewPatternInto(now,previewCrop);
     }
     previewFace.Tex.SetPixels32(previewCrop);previewFace.Tex.Apply(false);
@@ -248,7 +275,7 @@ internal sealed class Runner : MonoBehaviour {
      gc.cullingMask=savedGameplayMask&~(1<<hidden);
     }
     if(hidden<0)throw new InvalidOperationException("нет свободного слоя рендера");
-    previewFace=Face.Create(geometry);
+    previewFace=Face.Create(geometry,PreviewSide);
     if(previewFace==null)throw new InvalidOperationException("не найден шейдер HDRP/Unlit");
     previewFace.Go.name="VisorCam Preview Face (local only)";
     previewFace.Go.layer=hidden;
@@ -303,7 +330,7 @@ internal sealed class Runner : MonoBehaviour {
    try{
     if(!PickDevice(out var chosen,out var why)){preview.WebcamOff(why);Note(why);return;}
     Application.runInBackground=true;
-    previewWebcam=new WebCamTexture(chosen,256,192,15);
+    previewWebcam=new WebCamTexture(chosen,640,480,FrameCadence.Fps);
     previewWebcam.Play();
     previewDeadline=Time.unscaledTime+8;
     preview.RequestWebcam();
@@ -434,24 +461,26 @@ internal sealed class Runner : MonoBehaviour {
    foreach(ulong id in peers)if(id!=author)Send(id,kind,author,jpg);
  }
  void Receive(ulong sender,FastBufferReader r){
-  if(net==null || r.Length<1 || r.Length>Wire.Max+9)return;
+  // Netcode's named-message reader still includes its already-consumed header.
+  int payloadBytes=Wire.PayloadBytes(r.Length,r.Position);
+  if(net==null || payloadBytes<1 || payloadBytes>Wire.Max+(net.IsServer?1:9))return;
   try{
    r.ReadValueSafe(out byte kind); ulong author=sender;
    if(net.IsServer){
     if(sender==net.LocalClientId || !net.ConnectedClients.ContainsKey(sender))return;
-    if(kind==Hello && r.Length==1){if(peers.Count>=8&&!peers.Contains(sender))return;peers.Add(sender);Send(sender,Ready,0,null);return;}
+    if(kind==Hello && payloadBytes==1){if(peers.Count>=8&&!peers.Contains(sender))return;if(peers.Add(sender))Logger?.LogInfo("VisorCam network: modded client recognized.");Send(sender,Ready,0,null);return;}
     if(!peers.Contains(sender))return;
    } else {
     if(sender!=NetworkManager.ServerClientId)return;
-    if(kind==Ready && r.Length==1){ready=true;return;}
-    if(kind!=Stop&&kind!=Frame || r.Length<9)return;
+    if(kind==Ready && payloadBytes==1){if(!ready)Logger?.LogInfo("VisorCam network: modded host confirmed.");ready=true;return;}
+    if(kind!=Stop&&kind!=Frame || payloadBytes<9)return;
     r.ReadValueSafe(out author);
     if(author==net.LocalClientId)return;
    }
    if(kind==Stop&&r.Position==r.Length){RemoveFace(author);if(net.IsServer)Relay(author,Stop,null);return;}
    if(kind!=Frame)return;
    int count=r.Length-r.Position;
-   if(count<25||count>Wire.Max||!gate.Allow(author,Time.unscaledTime))return;
+   if(count<25||count>Wire.Max||!gate.Allow(author,Time.unscaledTime,count+32))return;
    var player=Find(author);if(player==null || player.isPlayerDead)return;
    byte[] jpg=new byte[count];r.ReadBytesSafe(ref jpg,count);
    if(!Wire.JpegOk(jpg))return;
@@ -461,6 +490,7 @@ internal sealed class Runner : MonoBehaviour {
      faces.Add(author,f);
    }
    if(!f.Tex.LoadImage(jpg,false))return;
+   if(f.Stamp==0)Logger?.LogInfo("VisorCam network: first visor frame received.");
    f.Stamp=Time.unscaledTime;
    if(net.IsServer)Relay(author,Frame,jpg);
   }catch(Exception e){Logger?.LogDebug("Invalid visor frame: "+e.GetType().Name);}
@@ -496,13 +526,13 @@ internal sealed class Runner : MonoBehaviour {
    LatePreview();
  }
  void RemoveFace(ulong id){if(faces.TryGetValue(id,out var f)){f.Dispose();faces.Remove(id);}}
- void StopLocal(bool send){
+ void StopLocal(bool send,string reason="manual toggle or session reset"){
    bool was=Active;
    if(camera!=null){camera.Stop();Destroy(camera);camera=null;}
    if(encoded!=null){Destroy(encoded);encoded=null;}
    pixels=null;synthetic=false;
    if(was&&send&&net!=null){if(net.IsServer)Relay(net.LocalClientId,Stop,null);else if(ready)Send(NetworkManager.ServerClientId,Stop,0,null);}
-   if(was)Note("Visor camera OFF");
+   if(was){Note("Visor camera OFF");Logger?.LogInfo("VisorCam network: stream stopped: "+reason+".");}
  }
  void Note(string s){status=s;until=Time.unscaledTime+4f;}
  void OnGUI(){
@@ -567,11 +597,11 @@ internal sealed class Runner : MonoBehaviour {
  }
  sealed class Face {
   public GameObject Go; public Material Mat; public Texture2D Tex; public float Stamp;
-  public static Face Create(Mesh mesh){
+  public static Face Create(Mesh mesh,int side=Wire.Side){
    var shader=Shader.Find("HDRP/Unlit")??Shader.Find("Unlit/Texture")??Shader.Find("Sprites/Default");
    if(shader==null)return null;
    var f=new Face();f.Go=new GameObject("VisorCam Face");f.Go.SetActive(false);
-   f.Tex=new Texture2D(Wire.Side,Wire.Side,TextureFormat.RGB24,false){filterMode=FilterMode.Bilinear,wrapMode=TextureWrapMode.Clamp};
+   f.Tex=new Texture2D(side,side,TextureFormat.RGB24,false){filterMode=FilterMode.Bilinear,wrapMode=TextureWrapMode.Clamp};
    f.Mat=new Material(shader);
    if(f.Mat.HasProperty("_UnlitColorMap")){f.Mat.SetTexture("_UnlitColorMap",f.Tex);f.Mat.SetColor("_UnlitColor",new Color(.78f,.85f,.86f,1));}
    else f.Mat.mainTexture=f.Tex;

@@ -1,7 +1,7 @@
 {
   "name": "VisorCam",
   "author": "Ludograd",
-  "version_number": "0.3.3",
+  "version_number": "0.3.7",
   "website_url": "https://github.com/valeravaskin90-debug/Ludograd-VisorCam",
   "description": "Put your webcam inside the standard Lethal Company helmet visor. F9 solo preview, F10 local cam, F7 lobby cam.",
   "dependencies": [
