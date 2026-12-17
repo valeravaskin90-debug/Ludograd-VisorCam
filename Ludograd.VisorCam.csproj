@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup>
+  <TargetFramework>netstandard2.1</TargetFramework><LangVersion>9.0</LangVersion><AssemblyName>Ludograd.VisorCam</AssemblyName><Version>0.3.3</Version>
+  <GameManaged Condition="'$(GameManaged)'==''">C:\steam\steamapps\common\Lethal Company\Lethal Company_Data\Managed</GameManaged>
+  <BepInExCore Condition="'$(BepInExCore)'==''">$(APPDATA)\r2modmanPlus-local\LethalCompany\profiles\MyProfile\BepInEx\core</BepInExCore>
+ </PropertyGroup>
+ <ItemGroup>
+  <Compile Remove="tests\**\*.cs;package\**\*.cs;backups\**\*.cs"/>
+  <Reference Include="BepInEx"><HintPath>$(BepInExCore)\BepInEx.dll</HintPath><Private>false</Private></Reference>
+  <GameRef Include="Assembly-CSharp;Unity.Netcode.Runtime;Unity.Collections;Unity.InputSystem;Unity.RenderPipelines.Core.Runtime;Unity.RenderPipelines.HighDefinition.Runtime;UnityEngine;UnityEngine.CoreModule;UnityEngine.PhysicsModule;UnityEngine.ImageConversionModule;UnityEngine.AudioModule;UnityEngine.IMGUIModule;UnityEngine.TextRenderingModule"/>
+  <Reference Include="@(GameRef)"><HintPath>$(GameManaged)\%(Identity).dll</HintPath><Private>false</Private></Reference>
+ </ItemGroup>
+</Project>
