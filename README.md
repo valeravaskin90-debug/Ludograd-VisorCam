@@ -1,6 +1,12 @@
 # VisorCam by Ludograd
 Веб-камера на штатном визоре в Lethal Company. При запуске игры камера выключена.
 
+## [⬇ Скачать VisorCam 0.3.3 (.zip)](https://github.com/valeravaskin90-debug/Ludograd-VisorCam/releases/download/v0.3.3/Ludograd-VisorCam-0.3.3.zip)
+
+Это готовый мод для игроков. Если прямая ссылка не запускает загрузку, открой [релиз 0.3.3](https://github.com/valeravaskin90-debug/Ludograd-VisorCam/releases/tag/v0.3.3) и в разделе **Assets** нажми **Ludograd-VisorCam-0.3.3.zip**. Зелёная кнопка **Code**, файл **Source code** и архив **-source.zip** скачивают исходники, а не готовый мод.
+
+**English:** [Download the ready-to-install mod ZIP](https://github.com/valeravaskin90-debug/Ludograd-VisorCam/releases/download/v0.3.3/Ludograd-VisorCam-0.3.3.zip) or open the [release assets](https://github.com/valeravaskin90-debug/Ludograd-VisorCam/releases/tag/v0.3.3). Import the ZIP without extracting it.
+
 ## Установка
 1. В r2modman выбери **Lethal Company** и создай отдельный тестовый профиль.
 2. Установи [BepInExPack 5.4.2305](https://thunderstore.io/c/lethal-company/p/BepInEx/BepInExPack/v/5.4.2305/).
